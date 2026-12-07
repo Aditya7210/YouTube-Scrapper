@@ -12,11 +12,21 @@ import subprocess
 import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
+import webbrowser
 
 import flet as ft
 
 import analyze_target_creators
 from api_key_store import ApiKeyProfile, ApiKeyStore, ApiKeyStoreError
+from app_updater import (
+    UpdateCheckResult,
+    UpdaterPrefsStore,
+    check_for_github_update,
+    download_and_verify_update,
+    get_current_executable_path,
+    is_frozen_executable,
+    launch_windows_self_replace_and_restart,
+)
 import main as discovery_main
 from run_state import (
     CheckpointStore,
@@ -24,6 +34,13 @@ from run_state import (
     DEFAULT_GENERAL_DAILY_LIMIT,
     QuotaSnapshot,
     QuotaTracker,
+)
+from version import (
+    APP_VERSION,
+    CHECKSUM_ASSET_NAME,
+    EXE_ASSET_NAME,
+    GITHUB_OWNER,
+    GITHUB_REPO,
 )
 from yt_scraper_core import (
     ConfigError,
@@ -220,6 +237,8 @@ class YouTubeMarketingApp:
         key_store: Optional[ApiKeyStore] = None,
         quota_tracker: Optional[QuotaTracker] = None,
         checkpoint_store: Optional[CheckpointStore] = None,
+        updater_prefs: Optional[UpdaterPrefsStore] = None,
+        auto_check_updates: bool = True,
     ) -> None:
         self.page = page
         self.key_store = key_store if key_store is not None else ApiKeyStore()
@@ -227,6 +246,10 @@ class YouTubeMarketingApp:
         self.checkpoint_store = (
             checkpoint_store if checkpoint_store is not None else CheckpointStore()
         )
+        self.updater_prefs = (
+            updater_prefs if updater_prefs is not None else UpdaterPrefsStore()
+        )
+        self._update_check_in_progress = False
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.quota_queue: "queue.Queue[QuotaSnapshot]" = queue.Queue()
         self.progress_queue: "queue.Queue[Tuple[int, int]]" = queue.Queue()
@@ -254,6 +277,8 @@ class YouTubeMarketingApp:
         self.refresh_api_profiles(update_ui=False)
         self._refresh_quota_display(update_ui=False)
         self.refresh_checkpoints(update_ui=False)
+        if auto_check_updates:
+            self._schedule_startup_update_check()
 
     def _palette(self) -> Dict[str, str]:
         return YT_PALETTES["dark" if self.page.theme_mode == ft.ThemeMode.DARK else "light"]
@@ -329,13 +354,19 @@ class YouTubeMarketingApp:
             color=pal["text_primary"],
         )
         self.header_subtitle = ft.Text(
-            "Creator discovery & channel analytics for marketing teams",
+            f"v{APP_VERSION} · Creator discovery & channel analytics for marketing teams",
             size=13,
             color=pal["text_secondary"],
         )
         self._title_texts.append(self.header_title)
         self._subtitle_texts.append(self.header_subtitle)
 
+        self.check_updates_btn = ft.OutlinedButton(
+            content=f"Check Updates (v{APP_VERSION})",
+            icon=ft.Icons.SYSTEM_UPDATE_ALT,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=20)),
+            on_click=self._on_check_updates_click,
+        )
         self.theme_switch = ft.Switch(
             label="YouTube Dark",
             value=True,
@@ -363,7 +394,11 @@ class YouTubeMarketingApp:
                             ),
                         ],
                     ),
-                    self.theme_switch,
+                    ft.Row(
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[self.check_updates_btn, self.theme_switch],
+                    ),
                 ],
             ),
         )
@@ -2082,6 +2117,307 @@ class YouTubeMarketingApp:
             del self.log_list.controls[:-500]
         if update_ui:
             self.page.update()
+
+    def _schedule_startup_update_check(self) -> None:
+        """Schedule a silent background GitHub release check if running inside an event loop."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._check_for_updates_on_startup())
+
+    async def _check_for_updates_on_startup(self) -> None:
+        await asyncio.sleep(1.2)
+        if self._update_check_in_progress or self.is_running:
+            return
+        await self._check_for_updates_flow(manual=False)
+
+    def _on_check_updates_click(self, _e: Any) -> None:
+        if self._update_check_in_progress:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._check_for_updates_flow(manual=True))
+        except RuntimeError:
+            result = check_for_github_update(
+                current_version=APP_VERSION,
+                owner=GITHUB_OWNER,
+                repo=GITHUB_REPO,
+                exe_asset_name=EXE_ASSET_NAME,
+                checksum_asset_name=CHECKSUM_ASSET_NAME,
+                ignore_skipped=True,
+                prefs_store=self.updater_prefs,
+            )
+            self._handle_update_check_result(result, manual=True)
+
+    async def _check_for_updates_flow(self, manual: bool) -> None:
+        if self._update_check_in_progress:
+            return
+        self._update_check_in_progress = True
+        if manual:
+            self.check_updates_btn.disabled = True
+            self.check_updates_btn.content = "Checking..."
+            self.page.update()
+        try:
+            result = await asyncio.to_thread(
+                check_for_github_update,
+                APP_VERSION,
+                GITHUB_OWNER,
+                GITHUB_REPO,
+                EXE_ASSET_NAME,
+                CHECKSUM_ASSET_NAME,
+                manual,
+                self.updater_prefs,
+            )
+        finally:
+            self._update_check_in_progress = False
+            if manual:
+                self.check_updates_btn.disabled = False
+                self.check_updates_btn.content = f"Check Updates (v{APP_VERSION})"
+                self.page.update()
+
+        self._handle_update_check_result(result, manual=manual)
+
+    def _handle_update_check_result(self, result: UpdateCheckResult, manual: bool) -> None:
+        if result.has_update:
+            self._append_log(
+                f"Update available on GitHub: v{result.latest_version} (installed v{result.current_version})."
+            )
+            self._show_update_available_dialog(result)
+            return
+
+        if not manual:
+            return
+
+        if result.status == "up_to_date":
+            extra = (
+                f"\n\n{result.release_notes}"
+                if result.release_notes and "No GitHub Releases" in result.release_notes
+                else ""
+            )
+            self._show_update_status_dialog(
+                "You're Up to Date",
+                f"You are running the latest version (v{APP_VERSION}).{extra}",
+                result.release_url,
+            )
+        else:
+            self._show_update_status_dialog(
+                "Update Check Failed",
+                (
+                    f"Could not check GitHub for updates:\n{result.error_message}\n\n"
+                    "You can keep using the current version normally without updating."
+                ),
+                result.release_url,
+            )
+
+    def _show_update_status_dialog(self, title: str, message: str, release_url: str) -> None:
+        def open_releases(_e: Any) -> None:
+            if release_url:
+                webbrowser.open(release_url)
+            self.page.pop_dialog()
+
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text(title),
+                content=ft.Text(message, selectable=True),
+                actions=[
+                    ft.TextButton("Open GitHub Releases", on_click=open_releases),
+                    ft.FilledButton(
+                        "OK",
+                        style=ft.ButtonStyle(bgcolor=YT_RED, color="#FFFFFF"),
+                        on_click=lambda _: self.page.pop_dialog(),
+                    ),
+                ],
+            )
+        )
+
+    def _show_update_available_dialog(self, result: UpdateCheckResult) -> None:
+        pal = self._palette()
+        size_mb = (
+            f" ({result.asset_size / (1024 * 1024):.1f} MB)"
+            if result.asset_size > 0
+            else ""
+        )
+        notes_text = result.release_notes or "Bug fixes and improvements."
+        frozen = is_frozen_executable()
+
+        progress_bar = ft.ProgressBar(
+            value=0,
+            color=YT_RED,
+            bgcolor=pal["elevated"],
+            visible=False,
+        )
+        status_label = ft.Text(
+            "",
+            size=12,
+            color=pal["text_secondary"],
+            visible=False,
+        )
+        not_now_btn = ft.TextButton("Not Now")
+        skip_btn = ft.TextButton("Skip This Version")
+        update_btn = ft.FilledButton(
+            f"Update & Restart{size_mb}" if frozen else "Open Release Page",
+            icon=ft.Icons.DOWNLOAD if frozen else ft.Icons.OPEN_IN_NEW,
+            style=ft.ButtonStyle(bgcolor=YT_RED, color="#FFFFFF"),
+        )
+
+        def close_not_now(_e: Any) -> None:
+            self.page.pop_dialog()
+
+        def skip_version(_e: Any) -> None:
+            self.updater_prefs.set_skipped_version(result.latest_version)
+            self._append_log(
+                f"Skipped update prompt for v{result.latest_version}. You can still update anytime via Check Updates."
+            )
+            self.page.pop_dialog()
+
+        async def perform_self_update() -> None:
+            current_exe = get_current_executable_path()
+            if current_exe is None:
+                if result.release_url:
+                    webbrowser.open(result.release_url)
+                self.page.pop_dialog()
+                return
+
+            update_btn.disabled = True
+            skip_btn.disabled = True
+            not_now_btn.disabled = True
+            progress_bar.visible = True
+            progress_bar.value = None
+            status_label.visible = True
+            status_label.value = f"Downloading v{result.latest_version} from GitHub..."
+            self.page.update()
+
+            download_queue: "queue.Queue[Tuple[int, int]]" = queue.Queue()
+            staged_exe = current_exe.with_name(f"{current_exe.stem}.update_new.exe")
+
+            def on_dl_progress(done: int, total: int) -> None:
+                download_queue.put((done, total))
+
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    download_and_verify_update,
+                    result.download_url,
+                    staged_exe,
+                    None,
+                    result.checksum_url or None,
+                    result.asset_name or EXE_ASSET_NAME,
+                    on_dl_progress,
+                )
+            )
+            while not task.done():
+                latest_prog: Optional[Tuple[int, int]] = None
+                while True:
+                    try:
+                        latest_prog = download_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                if latest_prog is not None:
+                    done_bytes, total_bytes = latest_prog
+                    if total_bytes > 0:
+                        progress_bar.value = min(done_bytes / total_bytes, 1.0)
+                        status_label.value = (
+                            f"Downloading v{result.latest_version}: "
+                            f"{done_bytes / (1024 * 1024):.1f} / {total_bytes / (1024 * 1024):.1f} MB"
+                        )
+                    else:
+                        status_label.value = (
+                            f"Downloading v{result.latest_version}: "
+                            f"{done_bytes / (1024 * 1024):.1f} MB"
+                        )
+                    self.page.update()
+                await asyncio.sleep(0.1)
+
+            try:
+                verified_path = task.result()
+            except Exception as exc:
+                update_btn.disabled = False
+                skip_btn.disabled = False
+                not_now_btn.disabled = False
+                progress_bar.visible = False
+                status_label.color = "#FF4E45"
+                status_label.value = f"Update failed: {exc}. Your current app is unchanged."
+                self.page.update()
+                return
+
+            progress_bar.value = 1.0
+            status_label.value = "Update verified! Restarting into the new version..."
+            self.page.update()
+            launch_windows_self_replace_and_restart(current_exe, verified_path)
+            await asyncio.sleep(0.25)
+            try:
+                await self.page.window.destroy()
+            except Exception:
+                try:
+                    await self.page.window.close()
+                except Exception:
+                    pass
+            sys.exit(0)
+
+        def on_update_click(_e: Any) -> None:
+            if not frozen:
+                if result.release_url:
+                    webbrowser.open(result.release_url)
+                self.page.pop_dialog()
+                return
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(perform_self_update())
+            except RuntimeError:
+                if result.release_url:
+                    webbrowser.open(result.release_url)
+                self.page.pop_dialog()
+
+        not_now_btn.on_click = close_not_now
+        skip_btn.on_click = skip_version
+        update_btn.on_click = on_update_click
+
+        source_note = (
+            ""
+            if frozen
+            else "\n\nRunning from Python source: pull latest changes on GitHub or download the .exe from Releases."
+        )
+
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text(f"Update Available: v{result.latest_version}"),
+                content=ft.Container(
+                    width=480,
+                    content=ft.Column(
+                        tight=True,
+                        spacing=10,
+                        controls=[
+                            ft.Text(
+                                f"Installed: v{result.current_version}  ->  Latest: v{result.latest_version}",
+                                weight=ft.FontWeight.W_600,
+                            ),
+                            ft.Text(
+                                "Updating is optional — click 'Not Now' to keep using your current version."
+                                + source_note,
+                                size=12,
+                                color=pal["text_secondary"],
+                            ),
+                            ft.Container(
+                                padding=ft.Padding.all(10),
+                                border_radius=8,
+                                bgcolor=pal["elevated"],
+                                border=ft.Border.all(1, pal["border"]),
+                                height=140,
+                                content=ft.Column(
+                                    scroll=ft.ScrollMode.AUTO,
+                                    controls=[ft.Text(notes_text, size=12, selectable=True)],
+                                ),
+                            ),
+                            progress_bar,
+                            status_label,
+                        ],
+                    ),
+                ),
+                actions=[skip_btn, not_now_btn, update_btn],
+            )
+        )
 
     def _show_error_dialog(self, title: str, message: str) -> None:
         self.page.show_dialog(

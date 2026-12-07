@@ -1,0 +1,91 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "version.py"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: "Optional release summary notes"
+        required: false
+        default: "Updated Windows standalone executable build."
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Read APP_VERSION from version.py
+        id: meta
+        shell: pwsh
+        run: |
+          $version = python -c "import version; print(version.APP_VERSION)"
+          $assetName = python -c "import version; print(version.EXE_ASSET_NAME)"
+          $checksumName = python -c "import version; print(version.CHECKSUM_ASSET_NAME)"
+          "app_version=$version" >> $env:GITHUB_OUTPUT
+          "tag_name=v$version" >> $env:GITHUB_OUTPUT
+          "asset_name=$assetName" >> $env:GITHUB_OUTPUT
+          "checksum_name=$checksumName" >> $env:GITHUB_OUTPUT
+
+      - name: Build Windows executable
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean YouTubeCreatorFinder.spec
+          $exePath = Join-Path "dist" "${{ steps.meta.outputs.asset_name }}"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected executable not found at $exePath"
+          }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLowerInvariant()
+          "$hash  ${{ steps.meta.outputs.asset_name }}" | Out-File -FilePath (Join-Path "dist" "${{ steps.meta.outputs.checksum_name }}") -Encoding ascii -NoNewline
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag_name }}"
+          $exePath = Join-Path "dist" "${{ steps.meta.outputs.asset_name }}"
+          $shaPath = Join-Path "dist" "${{ steps.meta.outputs.checksum_name }}"
+          $notes = "${{ github.event.inputs.release_notes }}"
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "Automated build for $tag. Existing users will be offered this optional update automatically on launch."
+          }
+
+          $releaseExists = $false
+          try {
+            gh release view $tag | Out-Null
+            $releaseExists = $true
+          } catch {
+            $releaseExists = $false
+          }
+
+          if ($releaseExists) {
+            gh release upload $tag $exePath $shaPath --clobber
+          } else {
+            gh release create $tag $exePath $shaPath --title "YouTube Creator Finder $tag" --notes $notes
+          }

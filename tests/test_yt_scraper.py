@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import analyze_target_creators  # noqa: E402
 import api_key_store  # noqa: E402
+import app_updater  # noqa: E402
 import gui_app  # noqa: E402
 import main as discovery_main  # noqa: E402
 import run_state  # noqa: E402
@@ -1237,6 +1239,143 @@ class TestQuotaTrackerAndResumableRuns(unittest.TestCase):
             self.assertEqual(cp_store.list_summaries(), [])
             self.assertTrue(tracker.get_snapshot("AIzaCycleKeyOne1111").general_exhausted)
             self.assertLessEqual(tracker.get_snapshot("AIzaCycleKeyTwo2222").effective_general_used, 7)
+
+
+class TestAppUpdater(unittest.TestCase):
+    def test_version_comparison(self) -> None:
+        self.assertTrue(app_updater.is_newer_version("v2.2.0", "2.1.0"))
+        self.assertTrue(app_updater.is_newer_version("2.10.0", "2.2.0"))
+        self.assertTrue(app_updater.is_newer_version("2.2.0", "2.2.0-beta.1"))
+        self.assertFalse(app_updater.is_newer_version("v2.1.0", "2.1.0"))
+        self.assertFalse(app_updater.is_newer_version("2.0.9", "2.1.0"))
+
+    def test_check_for_github_update_available_and_skip(self) -> None:
+        release_payload = {
+            "tag_name": "v2.2.0",
+            "name": "YouTube Creator Finder v2.2.0",
+            "body": "- Optional update improvements",
+            "html_url": "https://github.com/Aditya7210/YouTube-Scrapper/releases/tag/v2.2.0",
+            "assets": [
+                {
+                    "name": "YouTubeCreatorFinder.exe",
+                    "browser_download_url": "https://example.com/YouTubeCreatorFinder.exe",
+                    "size": 12345678,
+                },
+                {
+                    "name": "YouTubeCreatorFinder.exe.sha256",
+                    "browser_download_url": "https://example.com/YouTubeCreatorFinder.exe.sha256",
+                    "size": 90,
+                },
+            ],
+        }
+        raw = json.dumps(release_payload).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefs = app_updater.UpdaterPrefsStore(state_dir=Path(tmpdir))
+            res = app_updater.check_for_github_update(
+                current_version="2.1.0",
+                prefs_store=prefs,
+                http_get_bytes=lambda _url, _to: (200, raw),
+            )
+            self.assertEqual(res.status, "update_available")
+            self.assertEqual(res.latest_version, "2.2.0")
+            self.assertEqual(res.download_url, "https://example.com/YouTubeCreatorFinder.exe")
+            self.assertEqual(
+                res.checksum_url,
+                "https://example.com/YouTubeCreatorFinder.exe.sha256",
+            )
+
+            prefs.set_skipped_version("2.2.0")
+            skipped = app_updater.check_for_github_update(
+                current_version="2.1.0",
+                prefs_store=prefs,
+                http_get_bytes=lambda _url, _to: (200, raw),
+            )
+            self.assertEqual(skipped.status, "skipped")
+
+            manual = app_updater.check_for_github_update(
+                current_version="2.1.0",
+                ignore_skipped=True,
+                prefs_store=prefs,
+                http_get_bytes=lambda _url, _to: (200, raw),
+            )
+            self.assertEqual(manual.status, "update_available")
+
+    def test_check_for_github_update_404_and_network_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prefs = app_updater.UpdaterPrefsStore(state_dir=Path(tmpdir))
+            no_rel = app_updater.check_for_github_update(
+                current_version="2.1.0",
+                prefs_store=prefs,
+                http_get_bytes=lambda _url, _to: (404, b'{"message":"Not Found"}'),
+            )
+            self.assertEqual(no_rel.status, "up_to_date")
+            self.assertIn("No GitHub Releases", no_rel.release_notes)
+
+            def failing_fetch(_url: str, _to: float):
+                raise app_updater.UpdateError("offline")
+
+            err = app_updater.check_for_github_update(
+                current_version="2.1.0",
+                prefs_store=prefs,
+                http_get_bytes=failing_fetch,
+            )
+            self.assertEqual(err.status, "error")
+            self.assertIn("offline", err.error_message)
+
+    def test_download_and_verify_update_sha256_and_pe_header(self) -> None:
+        valid_exe = b"MZ" + b"\x00" * 128
+        expected_sha = hashlib.sha256(valid_exe).hexdigest()
+        sha_text = f"{expected_sha}  YouTubeCreatorFinder.exe\n".encode("utf-8")
+
+        def stream_bytes(payload: bytes):
+            def _stream(_url: str, target: Path, progress_cb) -> None:
+                target.write_bytes(payload)
+                if progress_cb:
+                    progress_cb(len(payload), len(payload))
+
+            return _stream
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir) / "YouTubeCreatorFinder.update_new.exe"
+            out = app_updater.download_and_verify_update(
+                download_url="https://example.com/YouTubeCreatorFinder.exe",
+                dest_path=dest,
+                checksum_url="https://example.com/YouTubeCreatorFinder.exe.sha256",
+                stream_download_fn=stream_bytes(valid_exe),
+                http_get_bytes=lambda _url, _to: (200, sha_text),
+            )
+            self.assertTrue(out.exists())
+            self.assertEqual(out.read_bytes(), valid_exe)
+
+            bad_dest = Path(tmpdir) / "BadHash.exe"
+            with self.assertRaises(app_updater.UpdateError):
+                app_updater.download_and_verify_update(
+                    download_url="https://example.com/YouTubeCreatorFinder.exe",
+                    dest_path=bad_dest,
+                    expected_sha256="0" * 64,
+                    stream_download_fn=stream_bytes(valid_exe),
+                )
+            self.assertFalse(bad_dest.exists())
+
+            not_pe_dest = Path(tmpdir) / "NotExe.exe"
+            with self.assertRaises(app_updater.UpdateError):
+                app_updater.download_and_verify_update(
+                    download_url="https://example.com/bad",
+                    dest_path=not_pe_dest,
+                    stream_download_fn=stream_bytes(b"<html>not an exe</html>" + b" " * 64),
+                )
+            self.assertFalse(not_pe_dest.exists())
+
+    def test_build_windows_self_replace_script(self) -> None:
+        script = app_updater.build_windows_self_replace_script(
+            current_exe=Path(r"C:\Apps\YouTubeCreatorFinder.exe"),
+            new_exe=Path(r"C:\Apps\YouTubeCreatorFinder.update_new.exe"),
+            pid=4321,
+        )
+        self.assertIn("$targetPid = 4321", script)
+        self.assertIn("Move-Item -LiteralPath $newExe -Destination $currentExe -Force", script)
+        self.assertIn("Start-Process -FilePath $currentExe", script)
 
 
 if __name__ == "__main__":
