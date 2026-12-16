@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 import hashlib
 import json
 from pathlib import Path
 import threading
 from typing import Any, Dict, List, Optional
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_STATE_DIR = Path.home() / ".youtube_creator_finder"
 QUOTA_FILENAME = "quota_usage.json"
@@ -17,7 +17,42 @@ CHECKPOINTS_DIRNAME = "checkpoints"
 
 DEFAULT_GENERAL_DAILY_LIMIT = 10_000
 DEFAULT_SEARCH_DAILY_LIMIT = 100
-PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+class _FallbackPacificTz(tzinfo):
+    """US Pacific (America/Los_Angeles) DST fallback when system tzdata is unavailable."""
+
+    @staticmethod
+    def _nth_sunday(year: int, month: int, n: int) -> datetime:
+        first_day = datetime(year, month, 1)
+        offset = (6 - first_day.weekday()) % 7
+        return first_day + timedelta(days=offset + (n - 1) * 7, hours=2)
+
+    def dst(self, dt: Optional[datetime]) -> timedelta:
+        if dt is None:
+            return timedelta(0)
+        start = self._nth_sunday(dt.year, 3, 2)
+        end = self._nth_sunday(dt.year, 11, 1)
+        naive = dt.replace(tzinfo=None)
+        if start <= naive < end:
+            return timedelta(hours=1)
+        return timedelta(0)
+
+    def utcoffset(self, dt: Optional[datetime]) -> timedelta:
+        return timedelta(hours=-8) + self.dst(dt)
+
+    def tzname(self, dt: Optional[datetime]) -> str:
+        return "PDT" if self.dst(dt) else "PST"
+
+
+def _load_pacific_tz() -> tzinfo:
+    try:
+        return ZoneInfo("America/Los_Angeles")
+    except ZoneInfoNotFoundError:
+        return _FallbackPacificTz()
+
+
+PACIFIC_TZ: tzinfo = _load_pacific_tz()
 
 
 def current_pacific_date() -> str:

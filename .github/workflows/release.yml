@@ -77,15 +77,17 @@ jobs:
           }
 
           $releaseExists = $false
-          try {
-            gh release view $tag | Out-Null
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
             $releaseExists = $true
-          } catch {
-            $releaseExists = $false
           }
+          $global:LASTEXITCODE = 0
 
           if ($releaseExists) {
             gh release upload $tag $exePath $shaPath --clobber
           } else {
             gh release create $tag $exePath $shaPath --title "YouTube Creator Finder $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release failed with exit code $LASTEXITCODE"
           }
