@@ -1,6 +1,6 @@
 """Application version and GitHub release metadata."""
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.3.0"
 APP_NAME = "YouTubeCreatorFinder"
 GITHUB_OWNER = "Aditya7210"
 GITHUB_REPO = "YouTube-Scrapper"
