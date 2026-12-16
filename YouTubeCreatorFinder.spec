@@ -3,6 +3,8 @@ from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 
+import flet_desktop  # Fail fast at build time if flet-desktop is missing
+
 datas = [('assets', 'assets')]
 binaries = []
 hiddenimports = ['keyring.backends.Windows']
@@ -10,9 +12,9 @@ datas += collect_data_files('certifi')
 datas += collect_data_files('httplib2')
 datas += collect_data_files('googleapiclient')
 hiddenimports += collect_submodules('keyring.backends')
-hiddenimports += collect_submodules('flet_desktop')
-tmp_ret = collect_all('flet')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+for pkg_name in ('flet', 'flet_desktop'):
+    tmp_ret = collect_all(pkg_name)
+    datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(

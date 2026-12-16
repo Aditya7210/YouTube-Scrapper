@@ -10,6 +10,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
@@ -2454,7 +2455,7 @@ class YouTubeMarketingApp:
             self.page.update()
 
             download_queue: "queue.Queue[Tuple[int, int]]" = queue.Queue()
-            staged_exe = current_exe.with_name(f"{current_exe.stem}.update_new.exe")
+            staged_exe = Path(tempfile.gettempdir()) / f"{current_exe.stem}.update_new.exe"
 
             def on_dl_progress(done: int, total: int) -> None:
                 download_queue.put((done, total))
@@ -2517,7 +2518,8 @@ class YouTubeMarketingApp:
                     await self.page.window.close()
                 except Exception:
                     pass
-            sys.exit(0)
+            await asyncio.sleep(0.1)
+            os._exit(0)
 
         def on_update_click(_e: Any) -> None:
             if not frozen:

@@ -1371,11 +1371,11 @@ class TestAppUpdater(unittest.TestCase):
     def test_build_windows_self_replace_script(self) -> None:
         script = app_updater.build_windows_self_replace_script(
             current_exe=Path(r"C:\Apps\YouTubeCreatorFinder.exe"),
-            new_exe=Path(r"C:\Apps\YouTubeCreatorFinder.update_new.exe"),
+            new_exe=Path(r"C:\Temp\YouTubeCreatorFinder.update_new.exe"),
             pid=4321,
         )
         self.assertIn("$targetPid = 4321", script)
-        self.assertIn("Move-Item -LiteralPath $newExe -Destination $currentExe -Force", script)
+        self.assertIn("Move-Item -LiteralPath $newExe -Destination $currentExe -Force -ErrorAction Stop", script)
         self.assertIn("Start-Process -FilePath $currentExe", script)
 
 
