@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import analyze_target_creators  # noqa: E402
 import api_key_store  # noqa: E402
 import app_updater  # noqa: E402
+import extract_channel_videos  # noqa: E402
 import gui_app  # noqa: E402
 import main as discovery_main  # noqa: E402
 import run_state  # noqa: E402
@@ -1376,6 +1377,245 @@ class TestAppUpdater(unittest.TestCase):
         self.assertIn("$targetPid = 4321", script)
         self.assertIn("Move-Item -LiteralPath $newExe -Destination $currentExe -Force", script)
         self.assertIn("Start-Process -FilePath $currentExe", script)
+
+
+class TestExtractChannelVideos(unittest.TestCase):
+    def test_extract_videos_for_multiple_channels_paginated_and_sorted(self) -> None:
+        mock_youtube = MagicMock()
+
+        def channels_list_side_effect(**kwargs):
+            req = MagicMock()
+            handle = kwargs.get("forHandle")
+            if handle == "@VansWorld":
+                req.execute.return_value = {
+                    "items": [
+                        {
+                            "id": "UC_VANS",
+                            "snippet": {"title": "Van's World", "customUrl": "@VansWorld"},
+                            "contentDetails": {"relatedPlaylists": {"uploads": "UU_VANS"}},
+                        }
+                    ]
+                }
+            elif handle == "@theresatrickforthat":
+                req.execute.return_value = {
+                    "items": [
+                        {
+                            "id": "UC_TRICK",
+                            "snippet": {"title": "There's a Trick for That", "customUrl": "@theresatrickforthat"},
+                            "contentDetails": {"relatedPlaylists": {"uploads": "UU_TRICK"}},
+                        }
+                    ]
+                }
+            else:
+                req.execute.return_value = {"items": []}
+            return req
+
+        def playlist_list_side_effect(**kwargs):
+            req = MagicMock()
+            pl = kwargs.get("playlistId")
+            tok = kwargs.get("pageToken")
+            if pl == "UU_VANS" and tok is None:
+                req.execute.return_value = {
+                    "items": [{"contentDetails": {"videoId": "v_van_1"}}],
+                    "nextPageToken": "p2",
+                }
+            elif pl == "UU_VANS" and tok == "p2":
+                req.execute.return_value = {
+                    "items": [{"contentDetails": {"videoId": "v_van_2"}}],
+                }
+            else:
+                req.execute.return_value = {
+                    "items": [{"contentDetails": {"videoId": "v_trick_1"}}],
+                }
+            return req
+
+        def videos_list_side_effect(**kwargs):
+            req = MagicMock()
+            ids = kwargs.get("id", "").split(",")
+            items = []
+            for vid_id in ids:
+                if vid_id == "v_van_1":
+                    items.append(
+                        {
+                            "id": "v_van_1",
+                            "snippet": {"title": "Low View Vid", "description": "", "publishedAt": "2024-01-01T00:00:00Z"},
+                            "statistics": {"viewCount": "500", "likeCount": "20", "commentCount": "2"},
+                            "contentDetails": {"duration": "PT5M30S"},
+                        }
+                    )
+                elif vid_id == "v_van_2":
+                    items.append(
+                        {
+                            "id": "v_van_2",
+                            "snippet": {"title": "=Viral Van Vid", "description": "#shorts", "publishedAt": "2025-02-01T00:00:00Z"},
+                            "statistics": {"viewCount": "150000", "likeCount": "3000"},
+                            "contentDetails": {"duration": "PT45S"},
+                        }
+                    )
+                elif vid_id == "v_trick_1":
+                    items.append(
+                        {
+                            "id": "v_trick_1",
+                            "snippet": {"title": "HVAC Trick", "description": "", "publishedAt": "2025-03-01T00:00:00Z"},
+                            "statistics": {"viewCount": "42000", "likeCount": "900", "commentCount": "44"},
+                            "contentDetails": {"duration": "PT12M10S"},
+                        }
+                    )
+            req.execute.return_value = {"items": items}
+            return req
+
+        mock_youtube.channels.return_value.list.side_effect = channels_list_side_effect
+        mock_youtube.playlistItems.return_value.list.side_effect = playlist_list_side_effect
+        mock_youtube.videos.return_value.list.side_effect = videos_list_side_effect
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            tracker = run_state.QuotaTracker(store_dir=tmp_path / "state")
+            result = extract_channel_videos.extract_videos_for_channels(
+                raw_channels=[
+                    "https://www.youtube.com/@VansWorld/",
+                    "https://www.youtube.com/@theresatrickforthat/",
+                ],
+                api_key="AIzaTestVideoExtractorKey123",
+                output_dir=tmp_path / "out",
+                base_output_name="both_channels",
+                per_channel_csv=False,
+                quota_tracker=tracker,
+                auto_cycle_keys=False,
+                youtube_client_factory=lambda _key: mock_youtube,
+            )
+
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["total_videos"], 3)
+            self.assertEqual(result["per_channel_csvs"], [])
+            self.assertTrue(result["output_csv"].exists())
+
+            with open(result["output_csv"], "r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                self.assertEqual(
+                    reader.fieldnames,
+                    [
+                        "Channel Name",
+                        "Video Title",
+                        "Video URL",
+                        "Published Date",
+                        "Views",
+                        "Likes",
+                        "Comments",
+                        "Duration",
+                    ],
+                )
+                rows = list(reader)
+
+            self.assertEqual(len(rows), 3)
+            # Trick comes alphabetically before Van's World; within Van's World highest views comes first
+            self.assertEqual(rows[0]["Channel Name"], "There's a Trick for That")
+            self.assertEqual(rows[0]["Video URL"], "https://www.youtube.com/watch?v=v_trick_1")
+            self.assertEqual(rows[0]["Duration"], "12:10")
+            self.assertEqual(rows[1]["Video URL"], "https://www.youtube.com/watch?v=v_van_2")
+            self.assertEqual(rows[1]["Views"], "150000")
+            self.assertEqual(rows[1]["Video Title"], "'=Viral Van Vid")
+            self.assertEqual(rows[1]["Comments"], "N/A")
+            self.assertEqual(rows[1]["Duration"], "0:45")
+            self.assertEqual(rows[2]["Video URL"], "https://www.youtube.com/watch?v=v_van_1")
+            self.assertEqual(rows[2]["Duration"], "5:30")
+
+    def test_gui_videos_mode_collect_params_and_execute_scrape(self) -> None:
+        mock_youtube = MagicMock()
+
+        def channels_list_side_effect(**kwargs):
+            req = MagicMock()
+            if kwargs.get("forHandle") == "@VansWorld":
+                req.execute.return_value = {
+                    "items": [
+                        {
+                            "id": "UC_VANS",
+                            "snippet": {"title": "Van's World", "customUrl": "@VansWorld"},
+                            "contentDetails": {"relatedPlaylists": {"uploads": "UU_VANS"}},
+                        }
+                    ]
+                }
+            else:
+                req.execute.return_value = {"items": []}
+            return req
+
+        pl_req = MagicMock()
+        pl_req.execute.return_value = {
+            "items": [{"contentDetails": {"videoId": "vid_99"}}]
+        }
+        vid_req = MagicMock()
+        vid_req.execute.return_value = {
+            "items": [
+                {
+                    "id": "vid_99",
+                    "snippet": {
+                        "title": "Sample Video",
+                        "description": "",
+                        "publishedAt": "2026-01-01T12:00:00Z",
+                    },
+                    "statistics": {"viewCount": "9876", "likeCount": "123", "commentCount": "14"},
+                    "contentDetails": {"duration": "PT1H02M05S"},
+                }
+            ]
+        }
+        mock_youtube.channels.return_value.list.side_effect = channels_list_side_effect
+        mock_youtube.playlistItems.return_value.list.return_value = pl_req
+        mock_youtube.videos.return_value.list.return_value = vid_req
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            app = gui_app.YouTubeMarketingApp.__new__(gui_app.YouTubeMarketingApp)
+            app.active_mode = "videos"
+            app.onetime_switch = MagicMock(value=True)
+            app.onetime_field = MagicMock(value="AIzaGuiVideoKey1234")
+            app.profile_dropdown = MagicMock(value=None)
+            app.output_dir_field = MagicMock(value=str(tmp_path))
+            app.output_name_field = MagicMock(value="gui_channel_videos")
+            app.audit_report_checkbox = MagicMock(value=False)
+            app.videos_channels_field = MagicMock(value="https://www.youtube.com/@VansWorld/")
+            app.videos_sort_dropdown = MagicMock(value="views")
+            app.videos_max_videos_field = MagicMock(value="")
+
+            params = app._collect_run_params()
+            self.assertEqual(params["mode"], "videos")
+            self.assertEqual(params["channels"], ["https://www.youtube.com/@VansWorld/"])
+            self.assertEqual(params["sort_by"], "views")
+            self.assertIsNone(params["max_videos"])
+
+            tracker = run_state.QuotaTracker(store_dir=tmp_path / "state")
+            cp_store = run_state.CheckpointStore(store_dir=tmp_path / "state")
+            with patch.object(gui_app, "build_youtube_client", return_value=mock_youtube):
+                summary = gui_app.YouTubeMarketingApp._execute_scrape(
+                    params=params,
+                    quota_tracker=tracker,
+                    checkpoint_store=cp_store,
+                )
+
+            self.assertEqual(summary["status"], "completed")
+            self.assertEqual(summary["mode"], "videos")
+            self.assertEqual(len(summary["creators"]), 1)
+            self.assertEqual(summary["creators"][0]["Duration"], "1:02:05")
+            self.assertTrue(summary["csv_path"].exists())
+
+            with open(summary["csv_path"], "r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                self.assertEqual(
+                    reader.fieldnames,
+                    [
+                        "Channel Name",
+                        "Video Title",
+                        "Video URL",
+                        "Published Date",
+                        "Views",
+                        "Likes",
+                        "Comments",
+                        "Duration",
+                    ],
+                )
+                csv_rows = list(reader)
+            self.assertEqual(len(csv_rows), 1)
+            self.assertEqual(csv_rows[0]["Views"], "9876")
+            self.assertEqual(csv_rows[0]["Duration"], "1:02:05")
 
 
 if __name__ == "__main__":

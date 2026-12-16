@@ -27,6 +27,7 @@ from app_updater import (
     is_frozen_executable,
     launch_windows_self_replace_and_restart,
 )
+import extract_channel_videos
 import main as discovery_main
 from run_state import (
     CheckpointStore,
@@ -549,6 +550,11 @@ class YouTubeMarketingApp:
             icon=ft.Icons.FACT_CHECK_OUTLINED,
             on_click=lambda _: self._switch_mode("channels"),
         )
+        self.vid_tab_btn = ft.OutlinedButton(
+            content="Extract Channel Videos",
+            icon=ft.Icons.VIDEO_LIBRARY_OUTLINED,
+            on_click=lambda _: self._switch_mode("videos"),
+        )
 
         self.keywords_field = ft.TextField(
             label="Search Keywords (one per line or comma-separated)",
@@ -735,6 +741,63 @@ class YouTubeMarketingApp:
             ],
         )
 
+        self.videos_channels_field = ft.TextField(
+            label="Channel URLs, @Handles, or UC... IDs (one per line or comma-separated)",
+            hint_text="e.g. https://www.youtube.com/@VansWorld/, https://www.youtube.com/@theresatrickforthat/",
+            multiline=True,
+            min_lines=3,
+            max_lines=5,
+            border_radius=10,
+            expand=True,
+        )
+        self.videos_sort_dropdown = ft.Dropdown(
+            label="Sort Order in CSV",
+            value="views",
+            width=240,
+            border_radius=10,
+            options=[
+                ft.DropdownOption(key="views", text="Views (Highest First)"),
+                ft.DropdownOption(key="date", text="Published Date (Oldest First)"),
+            ],
+        )
+        self.videos_max_videos_field = ft.TextField(
+            label="Max Videos / Channel", hint_text="All", width=180, border_radius=10
+        )
+        self.videos_panel = ft.Column(
+            spacing=10,
+            visible=False,
+            controls=[
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text(
+                            "Paste channel URLs or handles to export every video with Views, Likes, Comments, Published Date & Duration into 1 combined CSV.",
+                            size=12,
+                            color=pal["text_secondary"],
+                            expand=True,
+                        ),
+                        ft.OutlinedButton(
+                            content="Load .txt File",
+                            icon=ft.Icons.UPLOAD_FILE,
+                            style=ft.ButtonStyle(
+                                shape=ft.RoundedRectangleBorder(radius=20)
+                            ),
+                            on_click=self._pick_videos_file,
+                        ),
+                    ],
+                ),
+                self.videos_channels_field,
+                ft.Row(
+                    wrap=True,
+                    spacing=10,
+                    controls=[
+                        self.videos_sort_dropdown,
+                        self.videos_max_videos_field,
+                    ],
+                ),
+            ],
+        )
+
         self.enrich_contacts_checkbox = ft.Checkbox(
             label="Enrich contacts from public YouTube About links & creator websites (best-effort)",
             value=True,
@@ -743,13 +806,18 @@ class YouTubeMarketingApp:
 
         mode_card = self._section_card(
             "2. What Do You Want to Scrape?",
-            "Switch between keyword-based discovery or auditing a specific list of creators.",
+            "Discover channels by keyword, audit specific creators, or export all videos & view counts from target channels.",
             ft.Column(
                 spacing=12,
                 controls=[
-                    ft.Row(spacing=10, controls=[self.kw_tab_btn, self.ch_tab_btn]),
+                    ft.Row(
+                        wrap=True,
+                        spacing=10,
+                        controls=[self.kw_tab_btn, self.ch_tab_btn, self.vid_tab_btn],
+                    ),
                     self.keywords_panel,
                     self.channels_panel,
+                    self.videos_panel,
                     self.enrich_contacts_checkbox,
                 ],
             ),
@@ -1020,17 +1088,18 @@ class YouTubeMarketingApp:
 
     def _style_mode_pills(self) -> None:
         pal = self._palette()
-        is_kw = self.active_mode == "keywords"
-        self.kw_tab_btn.style = ft.ButtonStyle(
-            bgcolor=pal["pill_active_bg"] if is_kw else pal["pill_bg"],
-            color=pal["pill_active_fg"] if is_kw else pal["text_primary"],
-            shape=ft.RoundedRectangleBorder(radius=20),
+        mode_buttons = (
+            ("keywords", self.kw_tab_btn),
+            ("channels", self.ch_tab_btn),
+            ("videos", self.vid_tab_btn),
         )
-        self.ch_tab_btn.style = ft.ButtonStyle(
-            bgcolor=pal["pill_active_bg"] if not is_kw else pal["pill_bg"],
-            color=pal["pill_active_fg"] if not is_kw else pal["text_primary"],
-            shape=ft.RoundedRectangleBorder(radius=20),
-        )
+        for mode_name, btn in mode_buttons:
+            is_active = self.active_mode == mode_name
+            btn.style = ft.ButtonStyle(
+                bgcolor=pal["pill_active_bg"] if is_active else pal["pill_bg"],
+                color=pal["pill_active_fg"] if is_active else pal["text_primary"],
+                shape=ft.RoundedRectangleBorder(radius=20),
+            )
 
     def _on_toggle_theme(self, _e: Any) -> None:
         self.page.theme_mode = (
@@ -1043,9 +1112,10 @@ class YouTubeMarketingApp:
 
     def _switch_mode(self, mode: str) -> None:
         self.active_mode = mode
-        is_kw = mode == "keywords"
-        self.keywords_panel.visible = is_kw
-        self.channels_panel.visible = not is_kw
+        self.keywords_panel.visible = mode == "keywords"
+        self.channels_panel.visible = mode == "channels"
+        self.videos_panel.visible = mode == "videos"
+        self.enrich_contacts_checkbox.visible = mode in ("keywords", "channels")
         self._style_mode_pills()
         self.page.update()
 
@@ -1419,25 +1489,28 @@ class YouTubeMarketingApp:
             return files[0].path
         return None
 
-    async def _pick_keywords_file(self, _e: Any) -> None:
+    async def _load_txt_into_field(
+        self, target_field: ft.TextField, dialog_title: str
+    ) -> None:
         try:
-            chosen_path = await self._pick_txt_file_path("Select Keywords .txt File")
+            chosen_path = await self._pick_txt_file_path(dialog_title)
             if chosen_path:
-                self.keywords_field.value = Path(chosen_path).read_text(encoding="utf-8")
+                target_field.value = Path(chosen_path).read_text(encoding="utf-8")
                 self.page.update()
         except Exception as exc:
-            self._append_log(f"[ERROR] Failed selecting keywords file: {exc}")
+            self._append_log(f"[ERROR] Failed selecting file: {exc}")
             self._show_error_dialog("Could Not Read File", str(exc))
 
+    async def _pick_keywords_file(self, _e: Any) -> None:
+        await self._load_txt_into_field(self.keywords_field, "Select Keywords .txt File")
+
     async def _pick_channels_file(self, _e: Any) -> None:
-        try:
-            chosen_path = await self._pick_txt_file_path("Select Channels .txt File")
-            if chosen_path:
-                self.channels_field.value = Path(chosen_path).read_text(encoding="utf-8")
-                self.page.update()
-        except Exception as exc:
-            self._append_log(f"[ERROR] Failed selecting channels file: {exc}")
-            self._show_error_dialog("Could Not Read File", str(exc))
+        await self._load_txt_into_field(self.channels_field, "Select Channels .txt File")
+
+    async def _pick_videos_file(self, _e: Any) -> None:
+        await self._load_txt_into_field(
+            self.videos_channels_field, "Select Channels .txt File"
+        )
 
     async def _pick_output_dir(self, _e: Any) -> None:
         initial_dir = resolve_existing_directory(self.output_dir_field.value)
@@ -1565,6 +1638,26 @@ class YouTubeMarketingApp:
                 "enrich_contacts": bool(self.enrich_contacts_checkbox.value),
             }
 
+        if self.active_mode == "videos":
+            channels = parse_channel_entries(self.videos_channels_field.value or "")
+            if not channels:
+                raise ConfigError(
+                    "Please enter at least one YouTube @handle, channel URL, or UC... ID."
+                )
+            max_videos = self._parse_int(
+                self.videos_max_videos_field.value, "Max Videos / Channel", allow_blank=True
+            )
+            sort_by = (self.videos_sort_dropdown.value or "views").strip()
+            return {
+                "mode": "videos",
+                "api_key": api_key,
+                "output_csv": output_csv,
+                "audit_path": audit_path,
+                "channels": channels,
+                "sort_by": sort_by if sort_by in ("views", "date") else "views",
+                "max_videos": max_videos,
+            }
+
         channels = parse_channel_entries(self.channels_field.value or "")
         if not channels:
             raise ConfigError(
@@ -1642,6 +1735,16 @@ class YouTubeMarketingApp:
                 niche_keywords=params["niche_keywords"],
                 enrich_contacts=params.get("enrich_contacts", False),
             )
+        elif params["mode"] == "videos":
+            mode = "videos"
+            state = extract_channel_videos.build_video_extract_initial_state(
+                raw_inputs=params["channels"],
+                output_dir=str(output_csv.parent),
+                base_output_name=params.get("base_output_name") or output_csv.stem,
+                include_audit=include_audit,
+                sort_by=params.get("sort_by", "views"),
+                max_videos=params.get("max_videos"),
+            )
         else:
             mode = "channels"
             state = analyze_target_creators.build_targeted_initial_state(
@@ -1679,6 +1782,16 @@ class YouTubeMarketingApp:
                         audit_path=aud_p,
                         checkpoint_store=checkpoint_store,
                         script_name="gui_app.py (discovery)",
+                        on_progress=on_progress,
+                    )
+                if mode == "videos":
+                    return extract_channel_videos.run_extract_videos_job(
+                        youtube=youtube,
+                        state=job_state,
+                        output_csv=csv_p,
+                        audit_path=aud_p,
+                        checkpoint_store=checkpoint_store,
+                        script_name="gui_app.py (videos)",
                         on_progress=on_progress,
                     )
                 return analyze_target_creators.run_targeted_job(
@@ -1904,12 +2017,15 @@ class YouTubeMarketingApp:
         if error_log_path is not None:
             self._append_log(f"[ERROR] Error report saved -> {error_log_path}")
 
-        self._populate_results_table(creators[:25])
+        run_mode = summary.get("mode", params.get("mode", "channels"))
+        self._populate_results_table(creators[:25], mode=run_mode)
         self.refresh_api_profiles(update_ui=False)
         self._refresh_quota_display(update_ui=False)
         self.refresh_checkpoints(update_ui=False)
 
         status = summary.get("status", "completed")
+        item_word = "video" if run_mode == "videos" else "creator"
+        item_label = "Videos" if run_mode == "videos" else "Creators"
         cycled_profiles = summary.get("cycled_profiles") or []
         cycled_line = (
             f"\nAPI keys cycled during run: {', '.join(cycled_profiles)}"
@@ -1976,7 +2092,7 @@ class YouTubeMarketingApp:
                         f"{summary.get('stop_reason', '')}\n\n"
                         f"Channels completed: {done_cnt}\n"
                         f"Remaining queued: {rem_cnt}\n"
-                        f"Creators exported so far: {len(creators)}"
+                        f"{item_label} exported so far: {len(creators)}"
                         f"{cycled_line}{csv_line}{err_log_line}\n\n{hint}"
                     ),
                     actions=actions,
@@ -1984,7 +2100,7 @@ class YouTubeMarketingApp:
             )
             return
 
-        self.status_text.value = f"Done — exported {len(creators)} creator(s)."
+        self.status_text.value = f"Done — exported {len(creators)} {item_word}(s)."
         if clear_name_after:
             self.output_name_field.value = ""
             self._on_output_name_change(None)
@@ -2007,7 +2123,7 @@ class YouTubeMarketingApp:
             ft.AlertDialog(
                 title=ft.Text("Extraction Complete"),
                 content=ft.Text(
-                    f"Creators exported: {len(creators)}\n"
+                    f"{item_label} exported: {len(creators)}\n"
                     f"Skipped by filters: {summary['skipped_count']}\n"
                     f"Unresolved inputs: {summary['unresolved_count']}\n"
                     f"Errors recorded: {summary['error_count']}\n"
@@ -2029,28 +2145,76 @@ class YouTubeMarketingApp:
             )
         )
 
-    def _populate_results_table(self, rows: List[Dict[str, Any]]) -> None:
-        table_rows: List[ft.DataRow] = []
-        for row in rows:
-            subs = row.get("Subscribers", "")
-            subs_str = f"{subs:,}" if isinstance(subs, int) else str(subs)
-            avg_views = row.get("Recent 50 Long-Form - Top 10 Average Views", 0)
-            avg_str = f"{avg_views:,}" if isinstance(avg_views, int) else str(avg_views)
-            emails = str(row.get("Contact Emails", ""))
-            sponsors = str(row.get("Sponsorship", ""))
-            table_rows.append(
-                ft.DataRow(
-                    cells=[
-                        ft.DataCell(ft.Text(str(row.get("Channel Name", ""))[:32])),
-                        ft.DataCell(ft.Text(str(row.get("Country", "")))),
-                        ft.DataCell(ft.Text(subs_str)),
-                        ft.DataCell(ft.Text(avg_str)),
-                        ft.DataCell(ft.Text(emails[:34])),
-                        ft.DataCell(ft.Text(sponsors[:30])),
-                        ft.DataCell(ft.Text(str(row.get("Scan Status", "")))),
-                    ]
+    def _populate_results_table(
+        self, rows: List[Dict[str, Any]], mode: str = "channels"
+    ) -> None:
+        if mode == "videos":
+            self.results_table.columns = [
+                ft.DataColumn(ft.Text("Channel Name")),
+                ft.DataColumn(ft.Text("Video Title")),
+                ft.DataColumn(ft.Text("Published Date")),
+                ft.DataColumn(ft.Text("Views"), numeric=True),
+                ft.DataColumn(ft.Text("Likes"), numeric=True),
+                ft.DataColumn(ft.Text("Comments"), numeric=True),
+                ft.DataColumn(ft.Text("Duration")),
+            ]
+            table_rows: List[ft.DataRow] = []
+            for row in rows:
+                views = row.get("Views", 0)
+                likes = row.get("Likes", "N/A")
+                comments = row.get("Comments", "N/A")
+                table_rows.append(
+                    ft.DataRow(
+                        cells=[
+                            ft.DataCell(ft.Text(str(row.get("Channel Name", ""))[:24])),
+                            ft.DataCell(ft.Text(str(row.get("Video Title", ""))[:42])),
+                            ft.DataCell(ft.Text(str(row.get("Published Date", ""))[:10])),
+                            ft.DataCell(
+                                ft.Text(f"{views:,}" if isinstance(views, int) else str(views))
+                            ),
+                            ft.DataCell(
+                                ft.Text(f"{likes:,}" if isinstance(likes, int) else str(likes))
+                            ),
+                            ft.DataCell(
+                                ft.Text(
+                                    f"{comments:,}" if isinstance(comments, int) else str(comments)
+                                )
+                            ),
+                            ft.DataCell(ft.Text(str(row.get("Duration", "")))),
+                        ]
+                    )
                 )
-            )
+        else:
+            self.results_table.columns = [
+                ft.DataColumn(ft.Text("Channel")),
+                ft.DataColumn(ft.Text("Country")),
+                ft.DataColumn(ft.Text("Subscribers"), numeric=True),
+                ft.DataColumn(ft.Text("Recent Long-Form Avg"), numeric=True),
+                ft.DataColumn(ft.Text("Emails")),
+                ft.DataColumn(ft.Text("Sponsors")),
+                ft.DataColumn(ft.Text("Status")),
+            ]
+            table_rows = []
+            for row in rows:
+                subs = row.get("Subscribers", "")
+                subs_str = f"{subs:,}" if isinstance(subs, int) else str(subs)
+                avg_views = row.get("Recent 50 Long-Form - Top 10 Average Views", 0)
+                avg_str = f"{avg_views:,}" if isinstance(avg_views, int) else str(avg_views)
+                emails = str(row.get("Contact Emails", ""))
+                sponsors = str(row.get("Sponsorship", ""))
+                table_rows.append(
+                    ft.DataRow(
+                        cells=[
+                            ft.DataCell(ft.Text(str(row.get("Channel Name", ""))[:32])),
+                            ft.DataCell(ft.Text(str(row.get("Country", "")))),
+                            ft.DataCell(ft.Text(subs_str)),
+                            ft.DataCell(ft.Text(avg_str)),
+                            ft.DataCell(ft.Text(emails[:34])),
+                            ft.DataCell(ft.Text(sponsors[:30])),
+                            ft.DataCell(ft.Text(str(row.get("Scan Status", "")))),
+                        ]
+                    )
+                )
         self.results_table.rows = table_rows
         self.results_container.visible = bool(table_rows)
 

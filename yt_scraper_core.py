@@ -2118,6 +2118,8 @@ def finalize_resumable_job(
     paused_reason: Optional[str] = None,
     paused_status: str = "paused_quota",
     error_exc: Optional[BaseException] = None,
+    csv_exporter: Callable[[List[Dict[str, Any]], Path], None] = export_to_csv,
+    sort_rows_fn: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """
     Export accumulated creators to CSV (never overwriting), persist or remove the
@@ -2125,10 +2127,13 @@ def finalize_resumable_job(
     and return a standardized run summary.
     """
     creators: List[Dict[str, Any]] = list(state.get("analyzed_creators", []))
-    creators.sort(
-        key=lambda c: c["Subscribers"] if isinstance(c["Subscribers"], int) else -1,
-        reverse=True,
-    )
+    if sort_rows_fn is not None:
+        creators = sort_rows_fn(creators)
+    else:
+        creators.sort(
+            key=lambda c: c["Subscribers"] if isinstance(c["Subscribers"], int) else -1,
+            reverse=True,
+        )
     state["analyzed_creators"] = creators
 
     exported_csv: Optional[Path] = None
@@ -2136,7 +2141,7 @@ def finalize_resumable_job(
     if creators or paused_reason is None:
         audit.output_csv = str(output_csv.resolve())
         audit.audit_file = str(audit_path.resolve()) if audit_path is not None else ""
-        export_to_csv(creators, output_csv)
+        csv_exporter(creators, output_csv)
         exported_csv = output_csv
         if audit_path is not None:
             export_audit_report(audit, config_snapshot, audit_path)
