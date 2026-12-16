@@ -1,0 +1,46 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+.venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller build artifacts & standalone executables
+# (GitHub Releases publishes YouTubeCreatorFinder.exe via .github/workflows/release.yml)
+build/
+dist/
+*.manifest
+*.toc
+*.pkg
+*.pyz
+*.spec.bak
+
+# Local exports, run logs, checkpoints & updater staging files
+output/
+logs/
+*.csv
+*.log
+*.tmp
+*.part
+*.update_new.exe
+.youtube_creator_finder/
+
+# Local secrets & environment variables
+.env
+.env.*
+*api_key*
+credentials*.json
+client_secret*.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
